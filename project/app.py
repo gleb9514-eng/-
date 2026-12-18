@@ -6,9 +6,10 @@ app.py — графический интерфейс «Маркетплейс б
 import csv
 import os
 import sqlite3
+import math
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import database as db
 
@@ -118,16 +119,95 @@ def evaluate_price_risk(service_name, total_amount):
     return False, f"✔ Норма (база {base:.0f} ₽)"
 
 
+def get_role_kpis(user):
+    """Возвращает четыре метрики, отфильтрованные по роли текущего пользователя."""
+    conn = db.get_conn()
+    role, uid = user["role"], user["user_id"]
+    if role == "client":
+        where, params = "o.client_id=?", (uid,)
+    elif role == "relative":
+        where, params = "o.client_id IN (SELECT client_id FROM guardianships WHERE relative_id=?)", (uid,)
+    elif role == "master":
+        where, params = "o.master_id=?", (uid,)
+    else:
+        where, params = "1=1", ()
+    q = f"FROM orders o WHERE {where}"
+    total = conn.execute("SELECT COUNT(*) " + q, params).fetchone()[0]
+    active = conn.execute("SELECT COUNT(*) " + q + " AND o.status IN ('new','accepted','invoiced')", params).fetchone()[0]
+    done = conn.execute("SELECT COUNT(*) " + q + " AND o.status='paid'", params).fetchone()[0]
+    revenue = conn.execute(
+        "SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN invoices i ON i.invoice_id=p.invoice_id "
+        "JOIN orders o ON o.order_id=i.order_id WHERE " + where + " AND p.status='success'", params
+    ).fetchone()[0]
+    conn.close()
+    titles = {
+        "client": ("Мои заказы", "В процессе", "Оплачено заказов", "Мои расходы"),
+        "relative": ("Заказы подопечных", "Требуют внимания", "Оплачено заказов", "Расходы подопечных"),
+        "master": ("Мои назначения", "В работе", "Завершено", "Стоимость работ"),
+        "admin": ("Всего заказов", "В работе", "Оплачено заказов", "Оборот системы"),
+    }[role]
+    return [(titles[0], str(total), BLUE), (titles[1], str(active), "#0284C7"),
+            (titles[2], str(done), GREEN), (titles[3], f"{revenue:,.0f} ₽".replace(",", " "), ORANGE_HOVER)]
+
+
+def show_order_details(parent, order_id):
+    """Подробная карточка заказа и состав сметы, если она выставлена."""
+    conn = db.get_conn()
+    o = conn.execute("SELECT * FROM v_orders_full WHERE order_id=?", (order_id,)).fetchone()
+    inv = conn.execute("SELECT * FROM invoices WHERE order_id=? ORDER BY invoice_id DESC LIMIT 1", (order_id,)).fetchone()
+    items = conn.execute("SELECT title, quantity, unit_price FROM invoice_items WHERE invoice_id=?", (inv['invoice_id'],)).fetchall() if inv else []
+    conn.close()
+    if not o:
+        messagebox.showwarning("Заказ", "Этот заказ уже отсутствует в базе данных", parent=parent)
+        return
+    win = tk.Toplevel(parent)
+    win.title(f"БытСервис • Заказ №{order_id}")
+    win.geometry("650x530")
+    win.minsize(540, 420)
+    win.configure(bg=BG_MAIN)
+    win.transient(parent.winfo_toplevel())
+    card, box = make_card(win, f"Заказ №{order_id} • {ORDER_RU.get(o['status'],o['status'])}", padx=24, pady=20)
+    card.pack(fill="both", expand=True, padx=16, pady=16)
+    details = [
+        ("Клиент", o['client']), ("Мастер", o['master'] or "Не назначен"),
+        ("Услуга", o['service']), ("Адрес", o['address'] or "Не указан"),
+        ("Дата визита", o['scheduled_at'] or "Не назначена"),
+        ("Создан", o['created_at']),
+    ]
+    for title, value in details:
+        r = tk.Frame(box, bg=BG_CARD)
+        r.pack(fill="x", pady=3)
+        tk.Label(r, text=title, width=16, anchor="w", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=("Segoe UI", 11)).pack(side="left")
+        tk.Label(r, text=str(value), anchor="w", bg=BG_CARD, fg=TEXT_MAIN,
+                 font=("Segoe UI", 11, "bold"), wraplength=410, justify="left").pack(side="left")
+    tk.Frame(box, bg=BORDER, height=1).pack(fill="x", pady=12)
+    if inv:
+        tk.Label(box, text=f"Счёт №{inv['invoice_id']} • {INVOICE_RU[inv['status']]}", bg=BG_CARD,
+                 fg=BLUE, font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 7))
+        for item in items:
+            line = f"{item['title']} — {item['quantity']:g} × {item['unit_price']:,.0f} ₽"
+            tk.Label(box, text=line, bg=BG_CARD, fg=TEXT_MAIN,
+                     font=("Segoe UI", 11), anchor="w").pack(anchor="w")
+        tk.Label(box, text=f"Итого: {inv['total_amount']:,.0f} ₽", bg=BG_CARD, fg=GREEN,
+                 font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(12, 6))
+    else:
+        tk.Label(box, text="Смета пока не выставлена", bg=BG_CARD, fg=TEXT_MUTED,
+                 font=("Segoe UI", 11)).pack(anchor="w")
+    make_btn(box, "Закрыть", win.destroy, bg="#475569", hover="#334155", pady=7).pack(anchor="e", pady=(12,0))
+
+
 # ---------------------------------------------------------------- КЛИЕНТ
 class ClientNewOrder(tk.Frame):
     def __init__(self, parent, user, app):
         super().__init__(parent, bg=BG_MAIN)
         self.user, self.app, self.parsed = user, app, None
+        self.parsed_input = None
 
         card1, box1 = make_card(self, f"Кабинет клиента • {user['full_name']}")
         card1.pack(fill="x", pady=(0, 12))
 
-        tk.Label(box1, text="Опишите проблему своими словами или выберите быструю голосовую команду:",
+        tk.Label(box1, text="Опишите проблему или выберите пример текстового обращения:",
                  bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 12)).pack(anchor="w", pady=(0, 8))
 
         input_row = tk.Frame(box1, bg=BG_CARD)
@@ -147,35 +227,38 @@ class ClientNewOrder(tk.Frame):
         presets_row = tk.Frame(box1, bg=BG_CARD)
         presets_row.pack(fill="x", pady=(0, 12))
         presets = [
-            "🎤 «Починить текущий кран завтра утром»",
-            "🎤 «Поменять розетку сегодня вечером»",
-            "🎤 «Отремонтировать замок на двери»",
-            "🎤 «Доставка лекарств из аптеки»",
+            "💬 «Починить текущий кран завтра утром»",
+            "💬 «Поменять розетку сегодня вечером»",
+            "💬 «Отремонтировать замок на двери»",
+            "💬 «Доставка лекарств из аптеки»",
         ]
         for label in presets:
-            phrase = label.replace("🎤 «", "").replace("»", "")
+            phrase = label.replace("💬 «", "").replace("»", "")
             make_btn(presets_row, label, lambda p=phrase: self.voice(p),
                      bg="#E2E8F0", hover="#CBD5E1", fg=TEXT_MAIN,
                      font=("Segoe UI", 10, "bold"), padx=10, pady=6).pack(side="left", padx=(0, 8))
 
         btn_row = tk.Frame(box1, bg=BG_CARD)
         btn_row.pack(fill="x")
-        make_btn(btn_row, "🔍 Сформировать карточку (ИИ)", self.parse, bg=BLUE, hover=BLUE_HOVER, pady=10).pack(side="left", padx=(0, 10))
+        make_btn(btn_row, "🔍 Сформировать карточку", self.parse, bg=BLUE, hover=BLUE_HOVER, pady=10).pack(side="left", padx=(0, 10))
         self.confirm_btn = make_btn(btn_row, "✔ Подтвердить и вызвать мастера", self.confirm,
                                     bg=GREEN, hover=GREEN_HOVER, pady=10, state="disabled")
         self.confirm_btn.pack(side="left")
         set_btn_state(self.confirm_btn, "disabled")
 
-        card2, box2 = make_card(self, "Карточка заказа (Generative UI)")
+        card2, box2 = make_card(self, "Карточка заявки • учебный разбор текста")
         card2.pack(fill="x")
         self.card_label = tk.Label(
-            box2, text="Нажмите на любую голосовую кнопку выше или введите текст, чтобы ИИ собрал заявку.",
+            box2, text="Выберите пример выше или введите текст, чтобы ИИ собрал заявку.",
             bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 14), justify="left"
         )
         self.card_label.pack(anchor="w")
 
     def live_preview(self):
         text = self.entry.get().strip()
+        if text != self.parsed_input:
+            self.parsed = None
+            set_btn_state(self.confirm_btn, "disabled")
         res = db.parse_request(text) if text else None
         if res:
             self.ai_badge.config(text=f"ИИ: {res['category']} • {res['service']} (~{res['price']:.0f} ₽)", bg="#DBEAFE", fg=BLUE)
@@ -191,6 +274,7 @@ class ClientNewOrder(tk.Frame):
     def parse(self):
         text = self.entry.get().strip()
         self.parsed = db.parse_request(text) if text else None
+        self.parsed_input = text
         if not self.parsed:
             self.card_label.config(
                 fg=ORANGE_HOVER,
@@ -210,12 +294,17 @@ class ClientNewOrder(tk.Frame):
         set_btn_state(self.confirm_btn, "normal")
 
     def confirm(self):
+        if not self.parsed or self.entry.get().strip() != self.parsed_input:
+            messagebox.showwarning("Проверка заказа", "Текст изменился. Сформируйте карточку заново.")
+            self.parse()
+            return
         oid = db.create_order(self.user["user_id"], self.entry.get().strip(), self.parsed, self.user["address"])
         self.app.log(f"Клиент создал заказ #{oid}: «{self.parsed['service']}» ({self.parsed['scheduled_at']})")
         messagebox.showinfo("Готово", f"Заказ #{oid} создан! Ожидайте подтверждения мастера.")
         self.entry.delete(0, "end")
+        self.parsed, self.parsed_input = None, None
         self.live_preview()
-        self.card_label.config(fg=TEXT_MUTED, text="Нажмите на любую голосовую кнопку выше или введите текст, чтобы ИИ собрал заявку.")
+        self.card_label.config(fg=TEXT_MUTED, text="Выберите пример выше или введите текст, чтобы ИИ собрал заявку.")
         set_btn_state(self.confirm_btn, "disabled")
         self.app.refresh_all()
 class ClientOrders(tk.Frame):
@@ -232,7 +321,8 @@ class ClientOrders(tk.Frame):
         row = tk.Frame(box, bg=BG_CARD)
         row.pack(anchor="w")
         make_btn(row, "⚠ Открыть спор по заказу", self.dispute, bg=ORANGE, hover=ORANGE_HOVER).pack(side="left", padx=(0, 10))
-        make_btn(row, "📄 Скачать чек (.txt)", self.export_receipt, bg="#475569", hover="#334155").pack(side="left")
+        make_btn(row, "📄 Сохранить чек (.txt)", self.export_receipt, bg="#475569", hover="#334155").pack(side="left", padx=(0, 10))
+        make_btn(row, "🔎 Подробнее", self.details, bg=BLUE, hover=BLUE_HOVER).pack(side="left")
 
     def refresh(self):
         def tag_fn(r):
@@ -243,6 +333,11 @@ class ClientOrders(tk.Frame):
             return "odd"
         fill(self.tree, [(r["order_id"], r["service"], r["scheduled_at"], ORDER_RU[r["status"]],
                           r["master"] or "—") for r in db.client_orders(self.user["user_id"])], tag_fn)
+
+    def details(self):
+        oid = selected_id(self.tree)
+        if oid is not None:
+            show_order_details(self, oid)
 
     def dispute(self):
         oid = selected_id(self.tree)
@@ -262,7 +357,12 @@ class ClientOrders(tk.Frame):
         inv = conn.execute("SELECT * FROM invoices WHERE order_id = ? ORDER BY invoice_id DESC LIMIT 1", (oid,)).fetchone()
         items = conn.execute("SELECT * FROM invoice_items WHERE invoice_id = ?", (inv["invoice_id"],)).fetchall() if inv else []
         conn.close()
-        fname = f"receipt_order_{oid}.txt"
+        fname = filedialog.asksaveasfilename(
+            parent=self, title="Сохранить чек", defaultextension=".txt",
+            initialfile=f"receipt_order_{oid}.txt", filetypes=[("Текстовый файл", "*.txt")]
+        )
+        if not fname:
+            return
         lines = [
             "==================================================",
             "       БЫТСЕРВИС — ЭЛЕКТРОННЫЙ ЧЕК И СМЕТА",
@@ -287,7 +387,7 @@ class ClientOrders(tk.Frame):
         with open(fname, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         self.app.log(f"Сформирован электронный чек: {fname}")
-        messagebox.showinfo("Чек сохранён", f"Файл сохранён рядом с программой:\n{fname}")
+        messagebox.showinfo("Чек сохранён", f"Файл сохранён:\n{fname}")
 
 
 # ---------------------------------------------------------------- РОДСТВЕННИК
@@ -313,7 +413,7 @@ class RelativeInvoices(tk.Frame):
         row.pack(anchor="w")
         make_btn(row, "✔ Одобрить счёт", lambda: self.decide(True), bg=GREEN, hover=GREEN_HOVER).pack(side="left", padx=(0, 10))
         make_btn(row, "✖ Отклонить", lambda: self.decide(False), bg=RED, hover=RED_HOVER).pack(side="left", padx=(0, 10))
-        make_btn(row, "💳 Оплатить (PCI DSS)", self.pay, bg=BLUE, hover=BLUE_HOVER).pack(side="left")
+        make_btn(row, "💳 Оплатить (демо)", self.pay, bg=BLUE, hover=BLUE_HOVER).pack(side="left")
 
     def refresh(self):
         rows = []
@@ -409,9 +509,11 @@ class RelativeLimits(tk.Frame):
         if gid:
             try:
                 d_val, s_val = float(self.day.get()), float(self.one.get())
+                if not all(math.isfinite(v) and v >= 0 for v in (d_val, s_val)):
+                    raise ValueError("Лимиты должны быть неотрицательными конечными числами")
                 db.update_guardianship(gid, self.on.get(), d_val, s_val)
             except ValueError:
-                messagebox.showerror("Ошибка", "Лимиты должны быть числами")
+                messagebox.showerror("Ошибка", "Укажите корректные неотрицательные числовые лимиты")
                 return
             self.app.log(f"Обновлены лимиты опеки #{gid}: дневной={d_val:.0f} ₽, разовый={s_val:.0f} ₽")
             self.app.refresh_all()
@@ -502,7 +604,8 @@ class MasterOrders(tk.Frame):
         row = tk.Frame(box, bg=BG_CARD)
         row.pack(anchor="w")
         make_btn(row, "✔ Принять заказ", self.accept, bg=GREEN, hover=GREEN_HOVER).pack(side="left", padx=(0, 10))
-        make_btn(row, "📄 Выставить детализированную смету", self.invoice, bg=BLUE, hover=BLUE_HOVER).pack(side="left")
+        make_btn(row, "📄 Выставить детализированную смету", self.invoice, bg=BLUE, hover=BLUE_HOVER).pack(side="left", padx=(0, 10))
+        make_btn(row, "🔎 Подробнее", self.details, bg="#475569", hover="#334155").pack(side="left")
 
     def refresh(self):
         def tag_fn(r):
@@ -513,6 +616,11 @@ class MasterOrders(tk.Frame):
             return "odd"
         fill(self.tree, [(r["order_id"], r["service"], r["client"], r["address"] or "", r["scheduled_at"],
                           ORDER_RU[r["status"]]) for r in db.master_orders(self.user["user_id"])], tag_fn)
+
+    def details(self):
+        oid = selected_id(self.tree)
+        if oid is not None:
+            show_order_details(self, oid)
 
     def accept(self):
         oid = selected_id(self.tree)
@@ -616,7 +724,7 @@ class AdminOrders(tk.Frame):
         tk.Label(toolbar, text="Статус:", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 11)).pack(side="left", padx=(0, 6))
         cb = ttk.Combobox(
             toolbar, textvariable=self.filter_var, state="readonly", width=20,
-            values=["Все заказы", "Новый", "Принят мастером", "Выставлен счёт", "Оплачен"]
+            values=["Все заказы", "Новый", "Принят мастером", "Выставлен счёт", "Оплачен", "Отменён"]
         )
         cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda _: self.refresh())
@@ -624,11 +732,21 @@ class AdminOrders(tk.Frame):
         make_btn(toolbar, "🗑 Сбросить БД", self.reset_db, bg="#475569", hover="#334155",
                  font=("Segoe UI", 10, "bold"), padx=12, pady=6).pack(side="right", padx=(8, 0))
         make_btn(toolbar, "📊 Экспорт в CSV", self.export_csv, bg="#0284C7", hover="#0369A1",
-                 font=("Segoe UI", 10, "bold"), padx=12, pady=6).pack(side="right")
+                 font=("Segoe UI", 10, "bold"), padx=12, pady=6).pack(side="right", padx=(8, 0))
+        make_btn(toolbar, "💾 Копия БД", self.backup_db, bg=GREEN, hover=GREEN_HOVER,
+                 font=("Segoe UI", 10, "bold"), padx=10, pady=6).pack(side="right")
 
         f, self.tree = make_tree(box, [("id", "№", 55), ("client", "Клиент", 210), ("master", "Мастер", 190),
                                        ("service", "Услуга", 210), ("when", "Когда", 140), ("status", "Статус", 140)], height=7)
         f.pack(fill="both", expand=True)
+        make_btn(box, "🔎 Подробности выбранного заказа", self.details, bg=BLUE,
+                 hover=BLUE_HOVER, pady=7).pack(anchor="w", pady=(12, 0))
+        self._visible_rows = []
+
+    def details(self):
+        oid = selected_id(self.tree)
+        if oid is not None:
+            show_order_details(self, oid)
 
     def refresh(self):
         q = self.search_var.get().strip().lower()
@@ -638,7 +756,8 @@ class AdminOrders(tk.Frame):
             st_ru = ORDER_RU[r["status"]]
             if flt != "Все заказы" and st_ru != flt:
                 continue
-            if q and q not in r["service"].lower() and q not in r["client"].lower():
+            searchable = " ".join(str(v or "") for v in (r["order_id"], r["service"], r["client"], r["master"]))
+            if q and q not in searchable.lower():
                 continue
             rows.append((r["order_id"], r["client"], r["master"] or "—", r["service"], r["scheduled_at"], st_ru))
 
@@ -649,17 +768,39 @@ class AdminOrders(tk.Frame):
                 return "warn"
             return "odd"
 
+        self._visible_rows = rows
         fill(self.tree, rows, tag_fn)
 
     def export_csv(self):
-        fname = "orders_report.csv"
+        fname = filedialog.asksaveasfilename(
+            parent=self, title="Экспорт отфильтрованных заказов", defaultextension=".csv",
+            initialfile="bytservice_orders.csv", filetypes=[("CSV таблица", "*.csv")]
+        )
+        if not fname:
+            return
         with open(fname, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f, delimiter=";")
             writer.writerow(["ID", "Клиент", "Мастер", "Услуга", "Дата визита", "Статус"])
-            for r in db.all_orders():
-                writer.writerow([r["order_id"], r["client"], r["master"] or "—", r["service"], r["scheduled_at"], ORDER_RU[r["status"]]])
-        self.app.log(f"Администратор выгрузил реестр заказов в {fname}")
-        messagebox.showinfo("Экспорт завершён", f"Отчёт сохранён в файл:\n{fname}")
+            writer.writerows(self._visible_rows)
+        self.app.log(f"Администратор выгрузил {len(self._visible_rows)} заказов в {fname}")
+        messagebox.showinfo("Экспорт завершён", f"Выгружено строк: {len(self._visible_rows)}\nФайл: {fname}")
+
+    def backup_db(self):
+        fname = filedialog.asksaveasfilename(
+            parent=self, title="Создать резервную копию SQLite", defaultextension=".db",
+            initialfile=f"bytservice_backup_{datetime.now():%Y%m%d_%H%M}.db",
+            filetypes=[("SQLite база данных", "*.db")]
+        )
+        if not fname:
+            return
+        try:
+            with db.get_conn() as source, sqlite3.connect(fname) as destination:
+                source.backup(destination)
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showerror("Резервная копия", str(exc))
+            return
+        self.app.log(f"Создана резервная копия базы: {fname}")
+        messagebox.showinfo("Резервная копия", f"Данные сохранены в:\n{fname}")
 
     def reset_db(self):
         if messagebox.askyesno("Сброс БД", "Пересоздать базу marketplace.db с начальными тестовыми данными?"):
@@ -678,7 +819,7 @@ TABS = {
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("БытСервис — Маркетплейс бытовых услуг с ИИ-Защитником (Pro UI + SQLite)")
+        self.title("БытСервис 2.1 — учебный прототип • Python / Tkinter / SQLite")
         self.geometry("1220x800")
         self.minsize(1040, 680)
         self.configure(bg=BG_MAIN)
@@ -694,7 +835,23 @@ class App(tk.Tk):
                         background="#E2E8F0", foreground=TEXT_MAIN, relief="flat", padding=(8, 8))
         style.map("Treeview", background=[("selected", "#DBEAFE")], foreground=[("selected", BLUE)])
 
+        self.bind_all("<F1>", lambda _: self.show_help())
+        self.bind_all("<Control-r>", lambda _: self.refresh_all())
         self.show_login()
+
+    def show_help(self):
+        text = (
+            "БЫТСЕРВИС • СПРАВКА\n\n"
+            "Клиент: оформляйте заявку текстом, просматривайте заказы и чеки.\n"
+            "Мастер: принимайте заявки и выставляйте сметы.\n"
+            "Родственник: проверяйте счета и устанавливайте лимиты.\n"
+            "Администратор: проверяйте мастеров, споры, заказы, отчёты и резервную копию.\n\n"
+            "F1 — справка; Ctrl+R — обновить данные.\n\n"
+            "Важно: распознавание текста выполняется по ключевым словам; "
+            "запись голоса и списание реальных денег не выполняются. "
+            "Это учебная демонстрация, не настоящий банк или ИИ-сервис."
+        )
+        messagebox.showinfo("Справка • БытСервис", text, parent=self)
 
     def clear(self):
         for w in self.winfo_children():
@@ -777,6 +934,7 @@ class App(tk.Tk):
 
     def show_main(self, user):
         self.clear()
+        self.current_user = user
 
         top = tk.Frame(self, bg=BLUE, height=62, padx=22)
         top.pack(fill="x")
@@ -786,9 +944,13 @@ class App(tk.Tk):
         tk.Label(top, text=f"  |  {user['full_name']} ({ROLE_RU[user['role']]})",
                  font=("Segoe UI", 12), bg=BLUE, fg="#CBD5E1").pack(side="left")
 
+        make_btn(top, "❔ Справка", self.show_help, bg=BLUE_HOVER, hover="#334155",
+                 font=("Segoe UI", 11, "bold"), padx=12, pady=6).pack(side="right", padx=(0, 8), pady=13)
+        make_btn(top, "⟳ Обновить", self.refresh_all, bg=BLUE_HOVER, hover="#334155",
+                 font=("Segoe UI", 11, "bold"), padx=12, pady=6).pack(side="right", padx=(0, 8), pady=13)
         make_btn(top, "Выйти", self.show_login, bg=BLUE_HOVER, hover=RED,
                  font=("Segoe UI", 11, "bold"), padx=14, pady=6).pack(side="right", pady=13)
-        tk.Label(top, text="● Второй контур БД: АКТИВЕН", font=("Segoe UI", 11, "bold"),
+        tk.Label(top, text="● Защита платежей: учебная модель", font=("Segoe UI", 11, "bold"),
                  bg=GREEN, fg="#FFFFFF", padx=12, pady=5).pack(side="right", padx=(0, 12), pady=15)
         tk.Label(top, text="SQLite: marketplace.db", font=("Segoe UI", 10),
                  bg=BLUE_HOVER, fg="#E2E8F0", padx=10, pady=5).pack(side="right", padx=(0, 10), pady=16)
@@ -812,19 +974,14 @@ class App(tk.Tk):
         kpi_row = tk.Frame(workspace, bg=BG_MAIN)
         kpi_row.pack(fill="x", pady=(0, 12))
         self.kpi_lbls = {}
-        kpis = [
-            ("total", "Всего заказов в БД", BLUE),
-            ("pending", "В работе / ожидают", "#0284C7"),
-            ("invoiced", "Счетов на проверке", ORANGE_HOVER),
-            ("paid", "Безопасно оплачено", GREEN),
-        ]
-        for idx, (k, title, color) in enumerate(kpis):
+        kpis = get_role_kpis(user)
+        for idx, (title, value, color) in enumerate(kpis):
             c = tk.Frame(kpi_row, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=8)
             c.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else 10, 0))
             tk.Label(c, text=title, font=("Segoe UI", 10), bg=BG_CARD, fg=TEXT_MUTED).pack(anchor="w")
-            lbl = tk.Label(c, text="0", font=("Segoe UI", 17, "bold"), bg=BG_CARD, fg=color)
+            lbl = tk.Label(c, text=value, font=("Segoe UI", 17, "bold"), bg=BG_CARD, fg=color)
             lbl.pack(anchor="w")
-            self.kpi_lbls[k] = lbl
+            self.kpi_lbls[idx] = (c, lbl)
 
         content = tk.Frame(workspace, bg=BG_MAIN)
         content.pack(fill="both", expand=True)
@@ -846,7 +1003,7 @@ class App(tk.Tk):
                  bg="#16325C", fg="#38BDF8").pack(anchor="w")
         tk.Label(
             hint,
-            text="1. Клиент создаёт заказ\n2. Мастер выставляет счёт\n3. Родственник одобряет\n4. Оплата по токену PCI DSS",
+            text="1. Клиент создаёт заказ\n2. Мастер выставляет счёт\n3. Родственник одобряет\n4. Учебная имитация оплаты",
             font=("Segoe UI", 10), justify="left", bg="#16325C", fg="#E2E8F0"
         ).pack(anchor="w", pady=(4, 0))
 
@@ -872,12 +1029,9 @@ class App(tk.Tk):
         self.refresh_all()
 
     def refresh_all(self):
-        if hasattr(self, "kpi_lbls"):
-            tot, pend, inv, paid = get_kpi_stats()
-            self.kpi_lbls["total"].config(text=str(tot))
-            self.kpi_lbls["pending"].config(text=str(pend))
-            self.kpi_lbls["invoiced"].config(text=str(inv))
-            self.kpi_lbls["paid"].config(text=f"{paid:.0f} ₽")
+        if hasattr(self, "kpi_lbls") and hasattr(self, "current_user"):
+            for i, (title, val, _) in enumerate(get_role_kpis(self.current_user)):
+                self.kpi_lbls[i][1].config(text=val)
         if hasattr(self, "frames"):
             for f in self.frames.values():
                 if hasattr(f, "refresh"):

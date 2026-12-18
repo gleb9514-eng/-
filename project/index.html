@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>БытСервис · Полная версия</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <div id="root">
+    <section class="login">
+      <h1>БытСервис</h1>
+      <p id="startup">Открываем полную версию…</p>
+      <noscript>Для работы приложения включите JavaScript в браузере.</noscript>
+    </section>
+  </div>
+  <dialog></dialog>
+  <div role="status" id="toast"></div>
+  <script>
+    const progress = document.getElementById('startup');
+    if (location.protocol === 'file:') {
+      progress.textContent = 'Для сохранения заказов откройте run.bat в папке выше. Работайте во вкладке с адресом из окна запуска.';
+    } else {
+      const script = document.createElement('script');
+      script.src = '/app.js';
+      const report = () => {
+        if (progress.isConnected) progress.textContent = 'Не удалось загрузить интерфейс. Проверьте окно run.bat и откройте адрес из него в новой вкладке.';
+      };
+      script.onerror = report;
+      window.addEventListener('error', report, { once: true });
+      document.body.appendChild(script);
+      setTimeout(report, 15000);
+    }
+  </script>
+</body>
+
+</html>

@@ -10,6 +10,7 @@ database.py — работа с базой данных проекта «Мар�
 Интерфейс (app.py) только вызывает эти функции.
 """
 import hashlib
+import math
 import os
 import sqlite3
 import sys
@@ -319,6 +320,8 @@ def wards(relative_id):
 
 
 def update_guardianship(g_id, enabled, daily, single):
+    if not all(math.isfinite(float(v)) and float(v) >= 0 for v in (daily, single)):
+        raise ValueError("Финансовые лимиты должны быть конечными неотрицательными числами")
     _execute("UPDATE guardianships SET second_contour_enabled=?, daily_limit=?, single_limit=? "
              "WHERE guardianship_id=?", (1 if enabled else 0, daily, single, g_id))
 
